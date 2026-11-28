@@ -1,4 +1,16 @@
 #!/bin/bash -e
 . /etc/default/inithooks
 [ ! -e "$INITHOOKS_CONF" ] || . "$INITHOOKS_CONF"
+
+# A generated headless preseed has no customer DNS name or email. Keep the
+# firstboot fence in place and let the normal interactive pass ask for both.
+generated="${INITHOOKS_CONF}.headless-generated.sha256"
+if [[ "${AUTO_RUN:-}" == TRUE && "${APP_DOMAIN:-}" == DEFAULT && -f "$generated" ]]; then
+    read -r expected _ < "$generated" || true
+    if [[ "$expected" =~ ^[0-9a-f]{64}$ ]] &&
+       [[ "$(sha256sum < "$INITHOOKS_CONF")" == "$expected  -" ]]; then
+        echo 'Discourse setup will continue when you first log in.'
+        exit 0
+    fi
+fi
 exec /usr/local/sbin/turnkey-discourse setup "${APP_DOMAIN:-}" "${APP_EMAIL:-}"

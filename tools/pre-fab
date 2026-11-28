@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+: "${TKL_PRE_FAB_WORKDIR:?Set TKL_PRE_FAB_WORKDIR to an empty private directory}"
+: "${TKL_PRE_FAB_MANIFEST:?Set TKL_PRE_FAB_MANIFEST to the artifact manifest path}"
+cd "$(dirname "$0")/.."
+./tools/build-runtime "$TKL_PRE_FAB_WORKDIR"
+sha256sum overlay/usr/local/share/discourse/runtime.tar.gz \
+          overlay/usr/local/share/discourse/runtime.sha256 > "$TKL_PRE_FAB_MANIFEST"

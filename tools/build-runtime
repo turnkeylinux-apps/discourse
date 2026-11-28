@@ -1,6 +1,10 @@
 #!/bin/bash
 # Build a portable, unconfigured Discourse runtime in a disposable Docker host.
 set -euo pipefail
+if [ "$(uname -m)" != x86_64 ]; then
+    echo 'The pinned Discourse runtime currently supports amd64 builds only.' >&2
+    exit 1
+fi
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 work=${1:?Pass an empty, disposable build directory}

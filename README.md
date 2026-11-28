@@ -4,6 +4,7 @@ Build the Discourse runtime first on a disposable Docker-capable builder. The
 builder needs network access, Docker Buildx, Git, curl, gzip, and enough free
 space for the base image, build layers, and the exported runtime. The current
 amd64 QA build produced a 4.1 GB Docker image and a 1.67 GB compressed export.
+The pinned runtime currently targets amd64.
 
 ```sh
 tools/build-runtime /path/to/empty/build-directory
@@ -24,8 +25,10 @@ community setup. The DNS name must resolve to the server for links to work.
 
 The runtime configuration is `/var/discourse/containers/app.yml`, persistent
 data is under `/var/discourse/shared/standalone/`, and systemd controls
-`turnkey-discourse.service`. Retain the data and configuration together when
-backing up or restoring a community. The app configuration currently pins the
+`turnkey-discourse.service`. Retain that data, `app.yml`, and
+`/var/lib/turnkey-discourse/network.json` together when backing up or restoring
+a community. The service recreates its dedicated Docker network from this
+state if the network is missing. The app configuration currently pins the
 tested Discourse revision, so an upstream rebuild will continue using that
 revision until the administrator changes it. Validate the upgrade and backup
 paths before relying on them.

@@ -1,5 +1,6 @@
 #!/bin/bash -eux
 
+[ "$(dpkg --print-architecture)" = amd64 ]
 seed=/usr/local/share/discourse
 test -f "$seed/runtime.tar.gz"
 test -f "$seed/runtime.sha256"

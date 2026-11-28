@@ -10,6 +10,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 import yaml
 
@@ -17,7 +18,8 @@ ROOT = Path('/var/discourse')
 CONFIG = ROOT / 'containers/app.yml'
 STATE = Path('/var/lib/turnkey-discourse/network.json')
 NETWORK = 'turnkey-discourse'
-IMAGE = 'local_discourse/turnkey-build:latest'
+SEED_IMAGE = 'local_discourse/turnkey-build:latest'
+APP_IMAGE = 'local_discourse/app:latest'
 MASTER = Path('/etc/postfix/master.cf')
 BEGIN = '# BEGIN TURNKEY DISCOURSE SMTP'
 END = '# END TURNKEY DISCOURSE SMTP'
@@ -51,7 +53,40 @@ def network_info():
     network = details['IPAM']['Config'][0]
     subnet = ipaddress.ip_network(network['Subnet'])
     gateway = ipaddress.ip_address(network['Gateway'])
-    return {'gateway': str(gateway), 'subnet': str(subnet)}
+    dynamic_range = ipaddress.ip_network(network['IPRange'])
+    address = subnet.network_address + 1
+    if address == gateway:
+        address += 1
+    if address not in subnet or address in dynamic_range or address == subnet.broadcast_address:
+        raise RuntimeError('Docker network cannot reserve a separate app address')
+    return {'gateway': str(gateway), 'subnet': str(subnet),
+            'range': str(dynamic_range), 'address': str(address)}
+
+
+def create_network(state):
+    run('docker', 'network', 'create', '--label', 'org.turnkeylinux.discourse=true',
+        '--subnet', state['subnet'], '--gateway', state['gateway'],
+        '--ip-range', state['range'], NETWORK)
+
+
+def allocate_network():
+    probe = 'turnkey-discourse-probe-' + uuid.uuid4().hex
+    run('docker', 'network', 'create', probe)
+    try:
+        info = json.loads(run('docker', 'network', 'inspect', probe, capture=True))[0]['IPAM']['Config'][0]
+        subnet = ipaddress.ip_network(info['Subnet'])
+        gateway = ipaddress.ip_address(info['Gateway'])
+        halves = list(subnet.subnets(prefixlen_diff=1))
+        dynamic_range = halves[1]
+        address = subnet.network_address + 1
+        if address == gateway:
+            address += 1
+        if address not in halves[0] or address == subnet.broadcast_address:
+            raise RuntimeError('Docker allocated a subnet too small for Discourse')
+        return {'gateway': str(gateway), 'subnet': str(subnet),
+                'range': str(dynamic_range), 'address': str(address)}
+    finally:
+        run('docker', 'network', 'rm', probe)
 
 
 def without_listener():
@@ -110,18 +145,35 @@ def setup(domain, email):
     run('systemctl', 'start', 'docker.service')
     if subprocess.run(['docker', 'network', 'inspect', NETWORK],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-        run('docker', 'network', 'create', '--label', 'org.turnkeylinux.discourse=true', NETWORK)
-    state = network_info()
-    write_private(STATE, json.dumps(state) + '\n')
-    if subprocess.run(['docker', 'image', 'inspect', IMAGE],
+        state = allocate_network()
+        create_network(state)
+        write_private(STATE, json.dumps(state) + '\n')
+    else:
+        if not STATE.exists():
+            raise RuntimeError('Existing Discourse network has no saved state; preserve it before setup')
+        state = json.loads(STATE.read_text())
+        if state != network_info():
+            raise RuntimeError('Existing Discourse network conflicts with saved state')
+    if subprocess.run(['docker', 'image', 'inspect', SEED_IMAGE],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         run('docker', 'load', '-i', '/usr/local/share/discourse/runtime.tar.gz')
-    run('docker', 'image', 'inspect', IMAGE, capture=True)
+    seed = json.loads(run('docker', 'image', 'inspect', SEED_IMAGE, capture=True))[0]
+    if subprocess.run(['docker', 'image', 'inspect', APP_IMAGE],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        existing = json.loads(run('docker', 'image', 'inspect', APP_IMAGE, capture=True))[0]
+        if existing['Id'] != seed['Id']:
+            raise RuntimeError('An unrelated Discourse app image already exists; preserve it before setup')
+    else:
+        run('docker', 'tag', SEED_IMAGE, APP_IMAGE)
     config = {
         'templates': ['templates/postgres.template.yml', 'templates/redis.template.yml',
                       'templates/web.template.yml', 'templates/web.ratelimited.template.yml'],
+        'docker_args': '--network ' + NETWORK + ' --ip ' + state['address'],
         'expose': ['127.0.0.1:18080:80'],
         'params': {'version': '965da71ac4a33200355c52c34e562da9ea282569'},
+        'hooks': {'after_code': [{'exec': {'cd': '$home/plugins', 'cmd': [
+            'git clone https://github.com/discourse/docker_manager.git',
+            'cd docker_manager && git checkout fa6d57fd1e3fa69d3fbe9021251e0fe59b1f63e5']}}]},
         'env': {'DISCOURSE_HOSTNAME': domain, 'DISCOURSE_DEVELOPER_EMAILS': email,
                 'DISCOURSE_SMTP_ADDRESS': state['gateway'], 'DISCOURSE_SMTP_PORT': 2526,
                 'DISCOURSE_SKIP_EMAIL_SETUP': '0', 'DISCOURSE_FORCE_HTTPS': 'true',
@@ -158,15 +210,34 @@ def wait_for_site(domain):
 def start():
     clear_listener(True)
     state = json.loads(STATE.read_text())
-    if {key: state[key] for key in ('gateway', 'subnet')} != network_info():
+    if subprocess.run(['docker', 'network', 'inspect', NETWORK],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        create_network(state)
+    if state != network_info():
         raise RuntimeError('Discourse Docker network changed; restore its original gateway and address')
+    if subprocess.run(['docker', 'image', 'inspect', APP_IMAGE],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        raise RuntimeError('The Discourse app image is missing; restore the image compatible with the data')
+    app_exists = subprocess.run(['docker', 'inspect', 'app'], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL).returncode == 0
+    if app_exists:
+        app = json.loads(run('docker', 'inspect', 'app', capture=True))[0]
+        network = json.loads(run('docker', 'network', 'inspect', NETWORK, capture=True))[0]
+        attached = app['NetworkSettings']['Networks'].get(NETWORK, {})
+        if attached.get('NetworkID') != network['Id']:
+            image = json.loads(run('docker', 'image', 'inspect', APP_IMAGE, capture=True))[0]
+            mounts = {m['Destination']: m['Source'] for m in app['Mounts']}
+            if (app['State']['Running'] or app['Image'] != image['Id'] or
+                    mounts.get('/shared') != '/var/discourse/shared/standalone' or
+                    mounts.get('/var/log') != '/var/discourse/shared/standalone/log/var-log'):
+                raise RuntimeError('Existing app container does not match the restored Discourse runtime')
+            run('docker', 'rm', 'app')
     os.chdir(ROOT)
-    run('/usr/local/bin/discourse-launcher', 'start', 'app', '--run-image=' + IMAGE,
-        '--docker-args=--network=' + NETWORK)
+    run('/usr/local/bin/discourse-launcher', 'start', 'app', '--run-image=' + APP_IMAGE)
     details = json.loads(run('docker', 'inspect', 'app', capture=True))[0]
     address = ipaddress.ip_address(details['NetworkSettings']['Networks'][NETWORK]['IPAddress'])
-    if address not in ipaddress.ip_network(state['subnet']):
-        raise RuntimeError('Discourse container address is outside its managed network')
+    if str(address) != state['address']:
+        raise RuntimeError('Discourse container address does not match its reserved address')
     configure_postfix(state, address)
 
 
