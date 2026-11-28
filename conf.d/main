@@ -1,0 +1,16 @@
+#!/bin/bash -eux
+
+seed=/usr/local/share/discourse
+test -f "$seed/runtime.tar.gz"
+test -f "$seed/runtime.sha256"
+(cd "$seed" && sha256sum -c runtime.sha256)
+
+git clone https://github.com/discourse/discourse_docker.git /var/discourse
+git -C /var/discourse checkout --detach e00572d3e3de9768dd609c1a35ee93cd40e7c8e5
+tar -xOf /usr/local/src/discourse-launcher-2.6.4.tar.gz launcher > /usr/local/bin/discourse-launcher
+chmod 0755 /usr/local/bin/discourse-launcher
+rm /usr/local/src/discourse-launcher-2.6.4.tar.gz
+chmod 0755 /usr/local/sbin/turnkey-discourse /usr/lib/inithooks/firstboot.d/40discourse
+rm -f /etc/nginx/sites-enabled/tkl-default
+ln -s /etc/nginx/sites-available/discourse /etc/nginx/sites-enabled/discourse
+systemctl enable docker nginx

@@ -1,0 +1,20 @@
+templates:
+  - "templates/postgres.template.yml"
+  - "templates/redis.template.yml"
+  - "templates/web.template.yml"
+  - "templates/web.ratelimited.template.yml"
+params:
+  db_default_text_search_config: "pg_catalog.english"
+  version: "965da71ac4a33200355c52c34e562da9ea282569"
+env:
+  CREATE_DB_ON_BOOT: 1
+  MIGRATE_ON_BOOT: 1
+  PRECOMPILE_ON_BOOT: 1
+  UNICORN_WORKERS: 2
+hooks:
+  after_code:
+    - exec:
+        cd: $home/plugins
+        cmd:
+          - git clone https://github.com/discourse/docker_manager.git
+          - cd docker_manager && git checkout fa6d57fd1e3fa69d3fbe9021251e0fe59b1f63e5

@@ -1,0 +1,5 @@
+#!/bin/bash -e
+url=https://github.com/discourse/launcher/releases/download/v2.6.4/launcher-linux-amd64.tar.gz
+file=/usr/local/src/discourse-launcher-2.6.4.tar.gz
+curl -fL --retry 2 -o "$file" "$url"
+echo "2e6301ddfe3311f56a650066eada818100f294abb39f6983a6ef805175853e2c  $file" | sha256sum -c

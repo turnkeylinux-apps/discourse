@@ -1,0 +1,34 @@
+#!/bin/bash
+# Build a portable, unconfigured Discourse runtime in a disposable Docker host.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+work=${1:?Pass an empty, disposable build directory}
+out="$repo/overlay/usr/local/share/discourse"
+launcher_sha=2e6301ddfe3311f56a650066eada818100f294abb39f6983a6ef805175853e2c
+docker_rev=e00572d3e3de9768dd609c1a35ee93cd40e7c8e5
+base_digest=sha256:0daa369dfbe1d90fc6ff6dbacf1b6bd957d7bb29c42e3982abdb28792a8cad03
+
+mkdir -p "$work" "$out"
+work=$(cd "$work" && pwd)
+if [ -n "$(ls -A "$work")" ]; then
+    echo "Build directory must be empty: $work" >&2
+    exit 1
+fi
+curl -fL --retry 2 -o "$work/launcher.tar.gz" \
+    https://github.com/discourse/launcher/releases/download/v2.6.4/launcher-linux-amd64.tar.gz
+echo "$launcher_sha  $work/launcher.tar.gz" | sha256sum -c
+tar -xOf "$work/launcher.tar.gz" launcher > "$work/launcher-v2"
+chmod 0755 "$work/launcher-v2"
+git clone https://github.com/discourse/discourse_docker.git "$work/discourse_docker"
+git -C "$work/discourse_docker" checkout --detach "$docker_rev"
+docker pull "discourse/base@$base_digest"
+docker tag "discourse/base@$base_digest" discourse/base:2.0.20261126-1309
+cp "$repo/tools/runtime-build.yml" "$work/discourse_docker/containers/turnkey-build.yml"
+(
+    cd "$work/discourse_docker"
+    "$work/launcher-v2" build turnkey-build --network=host
+)
+docker save local_discourse/turnkey-build:latest | gzip -1 > "$out/runtime.tar.gz"
+(cd "$out" && sha256sum runtime.tar.gz > runtime.sha256)
+echo "Runtime written to $out/runtime.tar.gz"

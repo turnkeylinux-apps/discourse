@@ -1,0 +1,193 @@
+#!/usr/bin/python3
+"""Configure and start the TurnKey Discourse container."""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+import yaml
+
+ROOT = Path('/var/discourse')
+CONFIG = ROOT / 'containers/app.yml'
+STATE = Path('/var/lib/turnkey-discourse/network.json')
+NETWORK = 'turnkey-discourse'
+IMAGE = 'local_discourse/turnkey-build:latest'
+MASTER = Path('/etc/postfix/master.cf')
+BEGIN = '# BEGIN TURNKEY DISCOURSE SMTP'
+END = '# END TURNKEY DISCOURSE SMTP'
+
+
+def run(*args, capture=False):
+    return subprocess.run(args, check=True, text=True,
+                          stdout=subprocess.PIPE if capture else None).stdout
+
+
+def write_private(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.tmp')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        stream.write(content)
+    os.replace(temporary, path)
+
+
+def valid_domain(value):
+    if len(value) > 253 or '.' not in value:
+        return False
+    return all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', part)
+               for part in value.split('.'))
+
+
+def network_info():
+    details = json.loads(run('docker', 'network', 'inspect', NETWORK, capture=True))[0]
+    if details.get('Labels', {}).get('org.turnkeylinux.discourse') != 'true':
+        raise RuntimeError('Existing Docker network turnkey-discourse is not managed by Discourse')
+    network = details['IPAM']['Config'][0]
+    subnet = ipaddress.ip_network(network['Subnet'])
+    gateway = ipaddress.ip_address(network['Gateway'])
+    return {'gateway': str(gateway), 'subnet': str(subnet)}
+
+
+def without_listener():
+    old = MASTER.read_text()
+    if (BEGIN in old) != (END in old) or old.count(BEGIN) > 1 or old.count(END) > 1:
+        raise RuntimeError('Discourse SMTP configuration in master.cf is incomplete')
+    if BEGIN in old:
+        old = old[:old.index(BEGIN)] + old[old.index(END) + len(END):].lstrip('\n')
+    return old
+
+
+def clear_listener(reload_postfix):
+    old = MASTER.read_text()
+    new = without_listener()
+    if new != old:
+        MASTER.write_text(new)
+        if reload_postfix:
+            run('postfix', 'check')
+            run('postfix', 'reload')
+
+
+def configure_postfix(state, address):
+    old = without_listener()
+    listener = (
+        f"{BEGIN}\n{state['gateway']}:2526 inet n - y - - smtpd\n"
+        f"  -o mynetworks={address}/32\n"
+        "  -o smtpd_client_restrictions=permit_mynetworks,reject\n"
+        "  -o smtpd_relay_restrictions=permit_mynetworks,reject\n"
+        f"{END}\n"
+    )
+    MASTER.write_text(old.rstrip() + '\n\n' + listener)
+    run('postfix', 'check')
+    run('postfix', 'reload')
+
+
+def setup(domain, email):
+    if CONFIG.exists():
+        run('systemctl', 'enable', '--now', 'turnkey-discourse.service')
+        wait_for_site(None)
+        run('systemctl', 'restart', 'nginx.service')
+        return
+    if not domain or not email:
+        from libinithooks.dialog_wrapper import Dialog
+        dialog = Dialog('TurnKey Linux - Discourse setup')
+        domain = domain or dialog.get_input('Discourse domain',
+                  'Enter the public DNS name for this community.', '')
+        email = email or dialog.get_email('Discourse administrator',
+                  'Enter the email address that will register the administrator.', '')
+    domain = domain.strip().lower().rstrip('.')
+    email = email.strip()
+    if not valid_domain(domain) or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+        raise RuntimeError('A public DNS name and valid administrator email are required')
+    data = ROOT / 'shared/standalone'
+    if data.exists() and any(data.iterdir()):
+        raise RuntimeError('Existing Discourse data found without configuration; preserve it and restore app.yml')
+    run('systemctl', 'start', 'docker.service')
+    if subprocess.run(['docker', 'network', 'inspect', NETWORK],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        run('docker', 'network', 'create', '--label', 'org.turnkeylinux.discourse=true', NETWORK)
+    state = network_info()
+    write_private(STATE, json.dumps(state) + '\n')
+    if subprocess.run(['docker', 'image', 'inspect', IMAGE],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        run('docker', 'load', '-i', '/usr/local/share/discourse/runtime.tar.gz')
+    run('docker', 'image', 'inspect', IMAGE, capture=True)
+    config = {
+        'templates': ['templates/postgres.template.yml', 'templates/redis.template.yml',
+                      'templates/web.template.yml', 'templates/web.ratelimited.template.yml'],
+        'expose': ['127.0.0.1:18080:80'],
+        'params': {'version': '965da71ac4a33200355c52c34e562da9ea282569'},
+        'env': {'DISCOURSE_HOSTNAME': domain, 'DISCOURSE_DEVELOPER_EMAILS': email,
+                'DISCOURSE_SMTP_ADDRESS': state['gateway'], 'DISCOURSE_SMTP_PORT': 2526,
+                'DISCOURSE_SKIP_EMAIL_SETUP': '0', 'DISCOURSE_FORCE_HTTPS': 'true',
+                'CREATE_DB_ON_BOOT': 1, 'MIGRATE_ON_BOOT': 1, 'PRECOMPILE_ON_BOOT': 1,
+                'UNICORN_WORKERS': 2},
+        'volumes': [{'volume': {'host': '/var/discourse/shared/standalone', 'guest': '/shared'}},
+                    {'volume': {'host': '/var/discourse/shared/standalone/log/var-log', 'guest': '/var/log'}}],
+    }
+    write_private(CONFIG, yaml.safe_dump(config, sort_keys=False))
+    run('systemctl', 'enable', '--now', 'turnkey-discourse.service')
+    wait_for_site(domain)
+    run('systemctl', 'restart', 'nginx.service')
+    print('Discourse is ready. Open https://' + domain + ' and register the administrator using ' + email + '.')
+
+
+def wait_for_site(domain):
+    config = yaml.safe_load(CONFIG.read_text())
+    domain = domain or config['env']['DISCOURSE_HOSTNAME']
+    print('Preparing Discourse and its database. This can take several minutes.', flush=True)
+    request = urllib.request.Request('http://127.0.0.1:18080/',
+                                     headers={'Host': domain, 'X-Forwarded-Proto': 'https'})
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                if response.status == 200:
+                    return
+        except (OSError, urllib.error.URLError):
+            pass
+        time.sleep(5)
+    raise RuntimeError('Discourse did not become ready. Check journalctl -u turnkey-discourse and Docker logs.')
+
+
+def start():
+    clear_listener(True)
+    state = json.loads(STATE.read_text())
+    if {key: state[key] for key in ('gateway', 'subnet')} != network_info():
+        raise RuntimeError('Discourse Docker network changed; restore its original gateway and address')
+    os.chdir(ROOT)
+    run('/usr/local/bin/discourse-launcher', 'start', 'app', '--run-image=' + IMAGE,
+        '--docker-args=--network=' + NETWORK)
+    details = json.loads(run('docker', 'inspect', 'app', capture=True))[0]
+    address = ipaddress.ip_address(details['NetworkSettings']['Networks'][NETWORK]['IPAddress'])
+    if address not in ipaddress.ip_network(state['subnet']):
+        raise RuntimeError('Discourse container address is outside its managed network')
+    configure_postfix(state, address)
+
+
+def main():
+    if sys.argv[1:] and sys.argv[1] == 'setup' and len(sys.argv) == 4:
+        setup(sys.argv[2], sys.argv[3])
+    elif sys.argv[1:] == ['start']:
+        start()
+    elif sys.argv[1:] == ['stop']:
+        clear_listener(True)
+        os.chdir(ROOT)
+        run('/usr/local/bin/discourse-launcher', 'stop', 'app')
+    elif sys.argv[1:] == ['clear-mail']:
+        clear_listener(False)
+    else:
+        raise RuntimeError('Usage: turnkey-discourse setup DOMAIN EMAIL | start | stop')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
+        print('Discourse setup: ' + str(error), file=sys.stderr)
+        sys.exit(1)

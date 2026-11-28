@@ -1,0 +1,16 @@
+[Unit]
+Description=TurnKey Discourse
+Requires=docker.service postfix.service
+After=docker.service postfix.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/discourse/containers/app.yml
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/turnkey-discourse start
+ExecStop=/usr/local/sbin/turnkey-discourse stop
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+#!/bin/bash -e
+. /etc/default/inithooks
+[ ! -e "$INITHOOKS_CONF" ] || . "$INITHOOKS_CONF"
+exec /usr/local/sbin/turnkey-discourse setup "${APP_DOMAIN:-}" "${APP_EMAIL:-}"
