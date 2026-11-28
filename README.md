@@ -1,21 +1,16 @@
 # TurnKey Discourse source
 
-Build the Discourse runtime first on a disposable Docker-capable builder. The
-builder needs network access, Docker Buildx, Git, curl, gzip, and enough free
+Build the appliance on a disposable Docker-capable builder. The builder needs
+network access, Docker Buildx, Git, curl, gzip, and enough free
 space for the base image, build layers, and the exported runtime. The current
 amd64 QA build produced a 4.1 GB Docker image and a 1.67 GB compressed export.
 The pinned runtime currently targets amd64.
 
-```sh
-tools/build-runtime /path/to/empty/build-directory
-```
-
-The command verifies the official launcher archive, pins the Discourse Docker
-source, base image, app, and plugin, then writes `runtime.tar.gz` and its
-checksum into `overlay/usr/local/share/discourse/`. Those generated files are
-excluded from Git. Build the server image with the normal TKLDev Fab workflow
-using the same source tree. Run this preparation in an isolated builder: it
-executes upstream build commands with the builder's Docker daemon.
+The normal TKLDev Fab build generates a runtime outside the application source
+tree and stages it in the appliance filesystem. It verifies the official
+launcher archive and selects Discourse source revisions and a base image.
+Run the build in an isolated builder: it executes upstream build commands with
+the builder's Docker daemon.
 
 At first boot, provide a DNS name and administrator email address. Setup loads
 the runtime, creates a dedicated Docker network and a Postfix listener restricted

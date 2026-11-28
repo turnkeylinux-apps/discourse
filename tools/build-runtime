@@ -8,15 +8,16 @@ fi
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 work=${1:?Pass an empty, disposable build directory}
-out="$repo/overlay/usr/local/share/discourse"
+out=${2:?Pass an empty output directory outside the app source tree}
 launcher_sha=2e6301ddfe3311f56a650066eada818100f294abb39f6983a6ef805175853e2c
 docker_rev=e00572d3e3de9768dd609c1a35ee93cd40e7c8e5
 base_digest=sha256:0daa369dfbe1d90fc6ff6dbacf1b6bd957d7bb29c42e3982abdb28792a8cad03
 
 mkdir -p "$work" "$out"
 work=$(cd "$work" && pwd)
-if [ -n "$(ls -A "$work")" ]; then
-    echo "Build directory must be empty: $work" >&2
+out=$(cd "$out" && pwd)
+if [ -n "$(ls -A "$work")" ] || [ -n "$(ls -A "$out")" ] || [ "$work" = "$out" ]; then
+    echo 'Build and output directories must be distinct and empty.' >&2
     exit 1
 fi
 curl -fL --retry 2 -o "$work/launcher.tar.gz" \
