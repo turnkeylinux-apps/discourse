@@ -29,6 +29,8 @@ tar -xOf "$work/launcher.tar.gz" launcher > "$work/launcher-v2"
 chmod 0755 "$work/launcher-v2"
 git clone https://github.com/discourse/discourse_docker.git "$work/discourse_docker"
 git -C "$work/discourse_docker" checkout --detach "$docker_rev"
+# Retain the explicitly pinned plugin throughout the image build.
+git -C "$work/discourse_docker" apply --unidiff-zero "$repo/tools/pin-plugin-revision.patch"
 docker pull "discourse/base@$base_digest"
 docker tag "discourse/base@$base_digest" discourse/base:2.0.20261126-1309
 cp "$repo/tools/runtime-build.yml" "$work/discourse_docker/containers/turnkey-build.yml"

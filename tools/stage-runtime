@@ -16,7 +16,7 @@ mkdir "$generation/work" "$generation/artifact"
 install -d "$root/usr/local/share/discourse"
 install -m 0644 "$generation/artifact/runtime.tar.gz" "$generation/artifact/runtime.sha256" "$root/usr/local/share/discourse/"
 {
-    sha256sum Makefile tools/build-runtime tools/runtime-build.yml tools/stage-runtime
+    sha256sum Makefile tools/build-runtime tools/runtime-build.yml tools/stage-runtime tools/pin-plugin-revision.patch
     cat "$generation/artifact/runtime.sha256"
     (cd "$generation/artifact" && sha256sum runtime-provenance.txt)
 } > "$generation/provenance.sha256"

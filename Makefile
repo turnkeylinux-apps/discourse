@@ -1,7 +1,7 @@
 WEBMIN_FW_TCP_INCOMING = 22 80 443 12321
 
 # Fab expands stage prerequisites while its makefile is included.
-root.patched/deps/extra += tools/build-runtime tools/runtime-build.yml tools/stage-runtime
+root.patched/deps/extra += tools/build-runtime tools/runtime-build.yml tools/stage-runtime tools/pin-plugin-revision.patch
 
 include $(FAB_PATH)/common/mk/turnkey/nginx.mk
 include $(FAB_PATH)/common/mk/turnkey.mk
