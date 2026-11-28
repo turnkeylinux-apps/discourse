@@ -12,6 +12,8 @@ out=${2:?Pass an empty output directory outside the app source tree}
 launcher_sha=2e6301ddfe3311f56a650066eada818100f294abb39f6983a6ef805175853e2c
 docker_rev=e00572d3e3de9768dd609c1a35ee93cd40e7c8e5
 base_digest=sha256:0daa369dfbe1d90fc6ff6dbacf1b6bd957d7bb29c42e3982abdb28792a8cad03
+app_rev=965da71ac4a33200355c52c34e562da9ea282569
+plugin_rev=fa6d57fd1e3fa69d3fbe9021251e0fe59b1f63e5
 
 mkdir -p "$work" "$out"
 work=$(cd "$work" && pwd)
@@ -34,6 +36,24 @@ cp "$repo/tools/runtime-build.yml" "$work/discourse_docker/containers/turnkey-bu
     cd "$work/discourse_docker"
     "$work/launcher-v2" build turnkey-build --network=host
 )
+image=$(docker image inspect local_discourse/turnkey-build:latest --format '{{.Id}}')
+revisions=$(docker run --rm --pull=never --network=none --read-only \
+    --entrypoint /bin/bash "$image" -c '
+        set -e
+        git -c safe.directory=/var/www/discourse -C /var/www/discourse rev-parse HEAD
+        git -c safe.directory=/var/www/discourse/plugins/docker_manager -C /var/www/discourse/plugins/docker_manager rev-parse HEAD
+    ')
+expected=$(printf '%s\n%s' "$app_rev" "$plugin_rev")
+if [ "$revisions" != "$expected" ]; then
+    echo 'Built Discourse image does not contain the expected app and plugin revisions.' >&2
+    exit 1
+fi
+{
+    printf 'launcher_sha256 %s\ndiscourse_docker_commit %s\nbase_image %s\n' "$launcher_sha" "$docker_rev" "$base_digest"
+    printf 'discourse_commit %s\ndocker_manager_commit %s\n' "$app_rev" "$plugin_rev"
+    printf 'image_id %s\n' "$image"
+} > "$out/runtime-provenance.txt"
+docker tag "$image" local_discourse/turnkey-build:latest
 docker save local_discourse/turnkey-build:latest | gzip -1 > "$out/runtime.tar.gz"
 (cd "$out" && sha256sum runtime.tar.gz > runtime.sha256)
 echo "Runtime written to $out/runtime.tar.gz"

@@ -18,5 +18,7 @@ install -m 0644 "$generation/artifact/runtime.tar.gz" "$generation/artifact/runt
 {
     sha256sum Makefile tools/build-runtime tools/runtime-build.yml tools/stage-runtime
     cat "$generation/artifact/runtime.sha256"
+    (cd "$generation/artifact" && sha256sum runtime-provenance.txt)
 } > "$generation/provenance.sha256"
 mv -f "$generation/provenance.sha256" "$output/discourse-runtime-provenance.sha256"
+mv -f "$generation/artifact/runtime-provenance.txt" "$output/discourse-runtime-provenance.txt"
