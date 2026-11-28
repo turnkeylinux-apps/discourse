@@ -37,7 +37,7 @@ On a fresh destination, verify the checksum with `sha256sum -c app-image.sha256`
 load the archive with `docker load -i app-image.tar.gz`, and compare the loaded
 image ID with `app-image.id` before starting the restored service. Use the
 image that matches the backed-up database, especially after an upgrade. The app
-configuration currently pins the
-tested Discourse revision, so an upstream rebuild will continue using that
-revision until the administrator changes it. Validate the upgrade and backup
-paths before relying on them.
+configuration pins the tested Discourse revision. The installed upstream
+launcher may select a compatible plugin revision during an administrator
+rebuild; the seed build's plugin pin applies to the original image. Validate
+the upgrade and backup paths before relying on them.
