@@ -6,12 +6,17 @@ mkdir -p "$output"
 output=$(cd "$output" && pwd)
 test -d "$root"
 generation=$(mktemp -d "$output/discourse-runtime.XXXXXXXX")
+trap 'rm -rf -- "$generation"' EXIT
 mkdir "$generation/work" "$generation/artifact"
 ./tools/build-runtime "$generation/work" "$generation/artifact"
 (
     cd "$generation/artifact"
     sha256sum -c runtime.sha256
 )
-sha256sum tools/build-runtime tools/runtime-build.yml tools/stage-runtime > "$generation/generator.sha256"
 install -d "$root/usr/local/share/discourse"
 install -m 0644 "$generation/artifact/runtime.tar.gz" "$generation/artifact/runtime.sha256" "$root/usr/local/share/discourse/"
+{
+    sha256sum Makefile tools/build-runtime tools/runtime-build.yml tools/stage-runtime
+    cat "$generation/artifact/runtime.sha256"
+} > "$generation/provenance.sha256"
+mv -f "$generation/provenance.sha256" "$output/discourse-runtime-provenance.sha256"
