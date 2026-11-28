@@ -11,7 +11,7 @@ define _discourse-runtime/pre
 	@set -e; \
 	if [ -n "$(SOURCE_BUNDLE_PREPARED)" ]; then \
 		test -n "$(APP_SOURCE_NAME)"; \
-		set -- --working-tree "$(CURDIR)" --prepared-source "$(SOURCE_BUNDLE_PREPARED)/usr/src/$(APP_SOURCE_NAME)"; \
+		set -- --working-tree "$(CURDIR)" --prepared-source "$(SOURCE_BUNDLE_PREPARED)/usr/src/turnkey-$(APP_SOURCE_NAME)"; \
 	elif [ -n "$(APP_SOURCE_PATHS)" ]; then \
 		set -- --working-tree "$(CURDIR)" --tracked-paths "$(APP_SOURCE_PATHS)"; \
 	elif git -C "$(CURDIR)" rev-parse --show-toplevel >/dev/null 2>&1; then \
