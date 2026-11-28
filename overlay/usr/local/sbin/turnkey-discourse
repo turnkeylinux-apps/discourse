@@ -42,6 +42,11 @@ def write_private(path, content):
 def valid_domain(value):
     if len(value) > 253 or '.' not in value:
         return False
+    try:
+        ipaddress.ip_address(value)
+        return False
+    except ValueError:
+        pass
     return all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', part)
                for part in value.split('.'))
 
