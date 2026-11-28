@@ -13,4 +13,9 @@ if [[ "${AUTO_RUN:-}" == TRUE && "${APP_DOMAIN:-}" == DEFAULT && -f "$generated"
         exit 0
     fi
 fi
+if [[ "${AUTO_RUN:-}" == TRUE ]] &&
+   [[ -z "${APP_DOMAIN:-}" || "${APP_DOMAIN:-}" == DEFAULT || -z "${APP_EMAIL:-}" ]]; then
+    echo 'Unattended Discourse setup requires APP_DOMAIN and APP_EMAIL in the preseed.' >&2
+    exit 1
+fi
 exec /usr/local/sbin/turnkey-discourse setup "${APP_DOMAIN:-}" "${APP_EMAIL:-}"
