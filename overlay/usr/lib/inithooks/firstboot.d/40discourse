@@ -5,7 +5,7 @@
 # A generated headless preseed has no customer DNS name or email. Keep the
 # firstboot fence in place and let the normal interactive pass ask for both.
 generated="${INITHOOKS_CONF}.headless-generated.sha256"
-if [[ "${AUTO_RUN:-}" == TRUE && "${APP_DOMAIN:-}" == DEFAULT && -f "$generated" ]]; then
+if [[ -n "${AUTO_RUN:-}" && -z "${_TURNKEY_INIT:-}" && "${APP_DOMAIN:-}" == DEFAULT && -f "$generated" ]]; then
     read -r expected _ < "$generated" || true
     if [[ "$expected" =~ ^[0-9a-f]{64}$ ]] &&
        [[ "$(sha256sum < "$INITHOOKS_CONF")" == "$expected  -" ]]; then
@@ -13,7 +13,7 @@ if [[ "${AUTO_RUN:-}" == TRUE && "${APP_DOMAIN:-}" == DEFAULT && -f "$generated"
         exit 0
     fi
 fi
-if [[ "${AUTO_RUN:-}" == TRUE ]] &&
+if [[ -n "${AUTO_RUN:-}" && -z "${_TURNKEY_INIT:-}" ]] &&
    [[ -z "${APP_DOMAIN:-}" || "${APP_DOMAIN:-}" == DEFAULT || -z "${APP_EMAIL:-}" ]]; then
     echo 'Unattended Discourse setup requires APP_DOMAIN and APP_EMAIL in the preseed.' >&2
     exit 1
