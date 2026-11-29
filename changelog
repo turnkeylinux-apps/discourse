@@ -1,4 +1,4 @@
-turnkey-discourse (19.1-1) unstable; urgency=medium
+turnkey-discourse-19.1 (1) turnkey; urgency=medium
 
   * Introduce a Discourse community server with local app email delivery.
 
