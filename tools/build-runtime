@@ -34,11 +34,53 @@ git -C "$work/discourse_docker" apply --unidiff-zero "$repo/tools/pin-plugin-rev
 docker pull "discourse/base@$base_digest"
 docker tag "discourse/base@$base_digest" discourse/base:2.0.20261126-1309
 cp "$repo/tools/runtime-build.yml" "$work/discourse_docker/containers/turnkey-build.yml"
+# A disposable build host may need an additional public CA for its HTTPS
+# proxy. Trust it only during the upstream image build, never at runtime.
+build_ca_marker=
+if [ -n "${DISCOURSE_BUILD_CA_FILE:-}" ]; then
+    : "${DISCOURSE_BUILD_CA_SHA256:?Set the expected public build CA SHA-256}"
+    [[ $DISCOURSE_BUILD_CA_SHA256 =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid build CA SHA-256.' >&2; exit 1; }
+    test -f "$DISCOURSE_BUILD_CA_FILE"
+    cp -- "$DISCOURSE_BUILD_CA_FILE" "$work/build-ca.crt"
+    echo "$DISCOURSE_BUILD_CA_SHA256  $work/build-ca.crt" | sha256sum -c
+    openssl x509 -in "$work/build-ca.crt" -out "$work/build-ca-canonical.crt"
+    cmp -s "$work/build-ca.crt" "$work/build-ca-canonical.crt" || {
+        echo 'Build CA must contain one canonical public certificate only.' >&2; exit 1;
+    }
+    build_ca_marker=$(sed -n '2p' "$work/build-ca.crt")
+    [[ $build_ca_marker =~ ^[A-Za-z0-9+/=]{32,64}$ ]] || { echo 'Invalid build CA PEM.' >&2; exit 1; }
+    build_ca_encoded=$(base64 -w0 "$work/build-ca.crt")
+    {
+        printf '  before_code:\n    - exec:\n        cmd:\n'
+        printf '          - >-\n            printf %%s %s | base64 -d > /usr/local/share/ca-certificates/tkl-build-only.crt && echo "%s  /usr/local/share/ca-certificates/tkl-build-only.crt" | sha256sum -c && update-ca-certificates\n' "$build_ca_encoded" "$DISCOURSE_BUILD_CA_SHA256"
+        printf '  after_assets_precompile_build:\n    - exec:\n        cmd:\n'
+        printf '          - >-\n            test -f /usr/local/share/ca-certificates/tkl-build-only.crt && rm /usr/local/share/ca-certificates/tkl-build-only.crt && update-ca-certificates --fresh && test ! -e /usr/local/share/ca-certificates/tkl-build-only.crt\n'
+    } >> "$work/discourse_docker/containers/turnkey-build.yml"
+fi
 (
     cd "$work/discourse_docker"
     "$work/launcher-v2" build turnkey-build --network=host
 )
 image=$(docker image inspect local_discourse/turnkey-build:latest --format '{{.Id}}')
+if [ -n "$build_ca_marker" ]; then
+    docker run --rm --pull=never --network=none --read-only \
+        -e BUILD_CA_MARKER="$build_ca_marker" --entrypoint /bin/bash "$image" -c '
+            set -e
+            test ! -e /usr/local/share/ca-certificates/tkl-build-only.crt
+            if grep -Fq "$BUILD_CA_MARKER" /etc/ssl/certs/ca-certificates.crt; then
+                echo "Build-only CA remains in the runtime trust store." >&2
+                exit 1
+            else
+                test "$?" -eq 1
+            fi
+            test -z "${GIT_SSL_NO_VERIFY+x}"
+            su -s /bin/bash discourse -c "exit 0"
+            git_status=0
+            git_verify=$(su -s /bin/bash discourse -c "git config --type=bool --get-urlmatch http.sslVerify https://github.com/discourse/discourse.git") || git_status=$?
+            test "$git_status" -eq 0 || test "$git_status" -eq 1
+            test "$git_verify" != false
+        '
+fi
 revisions=$(docker run --rm --pull=never --network=none --read-only \
     --entrypoint /bin/bash "$image" -c '
         set -e
@@ -54,6 +96,7 @@ fi
     printf 'launcher_sha256 %s\ndiscourse_docker_commit %s\nbase_image %s\n' "$launcher_sha" "$docker_rev" "$base_digest"
     printf 'discourse_commit %s\ndocker_manager_commit %s\n' "$app_rev" "$plugin_rev"
     printf 'image_id %s\n' "$image"
+    if [ -n "$build_ca_marker" ]; then printf 'build_only_ca_sha256 %s\n' "$DISCOURSE_BUILD_CA_SHA256"; fi
 } > "$out/runtime-provenance.txt"
 docker tag "$image" local_discourse/turnkey-build:latest
 docker save local_discourse/turnkey-build:latest | gzip -1 > "$out/runtime.tar.gz"
