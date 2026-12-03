@@ -1,0 +1,236 @@
+#!/usr/bin/python3
+"""Create and verify a private Discourse native recovery bundle."""
+import argparse
+import fcntl
+import gzip
+import hashlib
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import uuid
+
+import yaml
+
+SERVICE_PATH = '/usr/local/sbin/turnkey-discourse'
+BACKUPS = Path('/var/discourse/shared/standalone/backups/default')
+LOCK = Path('/run/lock/turnkey-discourse-backup.lock')
+FILES = ('backup.tar.gz', 'app-image.tar.gz', 'app.yml', 'network.json')
+IMAGE_ID = re.compile(r'^sha256:[0-9a-f]{64}$')
+
+
+def service_module():
+    loader = importlib.machinery.SourceFileLoader('turnkey_discourse_service', SERVICE_PATH)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def regular(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Expected a regular file: ' + path.name)
+    return path
+
+
+def digest(path):
+    with regular(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def config_data(config_path, state_path):
+    config = yaml.safe_load(regular(config_path).read_bytes())
+    state = json.loads(regular(state_path).read_bytes())
+    if not isinstance(config, dict) or not isinstance(state, dict):
+        raise ValueError('Invalid Discourse configuration or network state')
+    volumes = config.get('volumes')
+    if not isinstance(volumes, list):
+        raise ValueError('Missing Discourse volume configuration')
+    try:
+        mounts = {item['volume']['guest']: item['volume']['host'] for item in volumes}
+        subnet = ipaddress.ip_network(state['subnet'])
+        address = ipaddress.ip_address(state['address'])
+        gateway = ipaddress.ip_address(state['gateway'])
+        dynamic = ipaddress.ip_network(state['range'])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError('Invalid Discourse configuration or network state') from error
+    if (mounts.get('/shared') != '/var/discourse/shared/standalone' or
+            mounts.get('/var/log') != '/var/discourse/shared/standalone/log/var-log' or
+            address not in subnet or gateway not in subnet or not dynamic.subnet_of(subnet) or
+            address == gateway or address in dynamic):
+        raise ValueError('Discourse configuration or network identity does not match')
+    return state
+
+
+def runtime_identity(service):
+    state = config_data(service.CONFIG, service.STATE)
+    if state != service.network_info():
+        raise ValueError('Managed Discourse network does not match saved state')
+    app = json.loads(service.run('docker', 'inspect', 'app', capture=True))[0]
+    image = json.loads(service.run('docker', 'image', 'inspect', service.APP_IMAGE, capture=True))[0]
+    network = json.loads(service.run('docker', 'network', 'inspect', service.NETWORK, capture=True))[0]
+    mounts = {item['Destination']: item['Source'] for item in app['Mounts']}
+    attached = app['NetworkSettings']['Networks'].get(service.NETWORK, {})
+    identity = image['Id']
+    if (not IMAGE_ID.fullmatch(identity) or not app['State']['Running'] or app['Image'] != identity or
+            mounts.get('/shared') != '/var/discourse/shared/standalone' or
+            mounts.get('/var/log') != '/var/discourse/shared/standalone/log/var-log' or
+            attached.get('NetworkID') != network['Id'] or attached.get('IPAddress') != state['address']):
+        raise ValueError('Running Discourse container does not match its image, mounts and network')
+    return identity
+
+
+def validate_native(path):
+    found = 0
+    with gzip.open(regular(path), mode='rb') as compressed:
+        with tarfile.open(fileobj=compressed, mode='r|') as archive:
+            for entry in archive:
+                name = Path(entry.name)
+                if name.is_absolute() or '..' in name.parts:
+                    raise ValueError('Unsafe native backup archive path')
+                if not (entry.isfile() or entry.isdir() or entry.islnk()):
+                    raise ValueError('Unsupported native backup archive entry')
+                if entry.islnk():
+                    target = Path(entry.linkname)
+                    if target.is_absolute() or '..' in target.parts:
+                        raise ValueError('Unsafe native backup hard link')
+                if name == Path('dump.sql.gz') and entry.isfile() and entry.size > 0:
+                    with gzip.GzipFile(fileobj=archive.extractfile(entry)) as dump:
+                        if not dump.read(1):
+                            raise ValueError('Native backup database dump is empty')
+                        while dump.read(1024 * 1024):
+                            pass
+                    found += 1
+        while compressed.read(1024 * 1024):
+            pass
+    if found != 1:
+        raise ValueError('Native backup must have one database dump')
+
+
+def validate_image(path, identity):
+    image_hash = identity.removeprefix('sha256:')
+    config_names = {image_hash + '.json', 'blobs/sha256/' + image_hash}
+    configs = {}
+    manifest = None
+    names = set()
+    with gzip.open(regular(path), mode='rb') as compressed:
+        with tarfile.open(fileobj=compressed, mode='r|') as archive:
+            for entry in archive:
+                if entry.name in names:
+                    raise ValueError('Duplicate image archive entry')
+                names.add(entry.name)
+                if entry.name in config_names:
+                    if not entry.isfile() or entry.size > 16 * 1024 * 1024:
+                        raise ValueError('Invalid image configuration')
+                    data = archive.extractfile(entry).read()
+                    configs[entry.name] = hashlib.sha256(data).hexdigest()
+                elif entry.name == 'manifest.json':
+                    if not entry.isfile() or entry.size > 16 * 1024 * 1024:
+                        raise ValueError('Invalid image manifest')
+                    manifest = json.load(archive.extractfile(entry))
+        while compressed.read(1024 * 1024):
+            pass
+    if not isinstance(manifest, list) or len(manifest) != 1 or not isinstance(manifest[0], dict):
+        raise ValueError('Invalid image manifest')
+    saved = manifest[0]
+    config = saved.get('Config')
+    layers = saved.get('Layers')
+    tags = saved.get('RepoTags')
+    if (not isinstance(config, str) or config not in configs or configs[config] != image_hash or
+            not isinstance(tags, list) or 'local_discourse/app:latest' not in tags or
+            not isinstance(layers, list) or not all(isinstance(layer, str) and layer in names for layer in layers)):
+        raise ValueError('Saved image does not match its recorded identity')
+
+
+def verify(bundle):
+    if bundle.is_symlink() or not bundle.is_dir():
+        raise ValueError('Expected a recovery bundle directory')
+    manifest = json.loads(regular(bundle / 'manifest.json').read_bytes())
+    if (not isinstance(manifest, dict) or manifest.get('format') != 'turnkey-discourse-native-v1' or
+            not isinstance(manifest.get('image_id'), str) or not IMAGE_ID.fullmatch(manifest['image_id']) or
+            not isinstance(manifest.get('files'), dict) or set(manifest['files']) != set(FILES)):
+        raise ValueError('Invalid recovery bundle manifest')
+    for name in FILES:
+        if manifest['files'][name] != digest(bundle / name):
+            raise ValueError('Recovery bundle checksum mismatch: ' + name)
+    config_data(bundle / 'app.yml', bundle / 'network.json')
+    validate_native(bundle / 'backup.tar.gz')
+    validate_image(bundle / 'app-image.tar.gz', manifest['image_id'])
+    return manifest['image_id']
+
+
+def create(destination):
+    service = service_module()
+    if destination.exists() or destination.is_symlink():
+        raise ValueError('Recovery bundle destination already exists')
+    destination.parent.resolve(strict=True)
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        identity = runtime_identity(service)
+        token = 'turnkey-' + uuid.uuid4().hex
+        destination.mkdir(mode=0o700)
+        work = destination
+        complete = False
+        try:
+            # Ask Discourse to include uploads even when they are in object storage.
+            subprocess.run(['docker', 'exec', 'app', 'discourse', 'backup', token, '--s3-uploads'],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            candidates = [p for p in BACKUPS.glob(token + '-*.tar.gz') if p.is_file() and not p.is_symlink()]
+            if len(candidates) != 1:
+                raise ValueError('Native backup did not produce one local archive with uploads')
+            shutil.copyfile(candidates[0], work / 'backup.tar.gz')
+            shutil.copyfile(regular(service.CONFIG), work / 'app.yml')
+            shutil.copyfile(regular(service.STATE), work / 'network.json')
+            with (work / 'app-image.tar.gz').open('wb') as raw:
+                with gzip.GzipFile(fileobj=raw, mode='wb', compresslevel=1, mtime=0) as compressed:
+                    proc = subprocess.Popen(['docker', 'image', 'save', service.APP_IMAGE],
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    try:
+                        shutil.copyfileobj(proc.stdout, compressed)
+                        proc.stdout.close()
+                        if proc.wait() != 0:
+                            raise ValueError('Could not save the Discourse image')
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+            if runtime_identity(service) != identity:
+                raise ValueError('Discourse runtime changed during backup')
+            manifest = {'format': 'turnkey-discourse-native-v1', 'image_id': identity,
+                        'files': {name: digest(work / name) for name in FILES}}
+            (work / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True, indent=2) + '\n')
+            verify(work)
+            complete = True
+        finally:
+            if not complete:
+                shutil.rmtree(work)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('create', 'verify'))
+    parser.add_argument('directory', type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.action == 'create':
+        create(args.directory)
+        print('Discourse native recovery bundle created')
+    else:
+        verify(args.directory)
+        print('Discourse native recovery bundle verified')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except yaml.YAMLError:
+        raise SystemExit('Discourse recovery bundle: invalid configuration')
+    except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, tarfile.TarError,
+            subprocess.CalledProcessError) as error:
+        raise SystemExit('Discourse recovery bundle: ' + str(error))

@@ -41,3 +41,14 @@ configuration pins the tested Discourse revision. The installed upstream
 launcher may select a compatible plugin revision during an administrator
 rebuild; the seed build's plugin pin applies to the original image. Validate
 the upgrade and backup paths before relying on them.
+
+The appliance also provides a native recovery bundle helper for a backup
+profile. Run `turnkey-discourse-backup create DIRECTORY` with a new private
+directory path. It records a native database and uploads backup, the running
+app image, `app.yml`, and the saved network state. The helper requests S3
+uploads when configured, which can take time and incur transfer charges.
+Run `turnkey-discourse-backup verify DIRECTORY` before using a bundle. Protect
+the directory as confidential backup data and authenticate it through the
+backup system; its checksums detect changes but do not authenticate the source.
+Native restore and the backup system's rollback integration require a separate
+recovery workflow.
