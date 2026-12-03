@@ -24,6 +24,16 @@ BACKUPS = Path('/var/discourse/shared/standalone/backups/default')
 LOCK = Path('/run/lock/turnkey-discourse-backup.lock')
 FILES = ('backup.tar.gz', 'app-image.tar.gz', 'app.yml', 'network.json')
 IMAGE_ID = re.compile(r'^sha256:[0-9a-f]{64}$')
+NATIVE_NAME = re.compile(r'^[A-Za-z0-9_-]+(?P<version>-v(?:\d{4}-\d{1,2}-\d+(?:-latest(?:-\d+)?)?-)?\d{14})\.tar\.gz$')
+
+
+def native_version(name):
+    if not isinstance(name, str) or len(name) > 240:
+        raise ValueError('Invalid native backup filename')
+    match = NATIVE_NAME.fullmatch(name)
+    if not match:
+        raise ValueError('Invalid native backup filename')
+    return match.group('version')
 
 
 def service_module():
@@ -157,6 +167,7 @@ def verify(bundle):
             not isinstance(manifest.get('image_id'), str) or not IMAGE_ID.fullmatch(manifest['image_id']) or
             not isinstance(manifest.get('files'), dict) or set(manifest['files']) != set(FILES)):
         raise ValueError('Invalid recovery bundle manifest')
+    native_version(manifest.get('native_filename'))
     for name in FILES:
         if manifest['files'][name] != digest(bundle / name):
             raise ValueError('Recovery bundle checksum mismatch: ' + name)
@@ -186,6 +197,7 @@ def create(destination, lock_held=False):
             candidates = [p for p in BACKUPS.glob(token + '-*.tar.gz') if p.is_file() and not p.is_symlink()]
             if len(candidates) != 1:
                 raise ValueError('Native backup did not produce one local archive with uploads')
+            native_version(candidates[0].name)
             shutil.copyfile(candidates[0], work / 'backup.tar.gz')
             shutil.copyfile(regular(service.CONFIG), work / 'app.yml')
             shutil.copyfile(regular(service.STATE), work / 'network.json')
@@ -205,6 +217,7 @@ def create(destination, lock_held=False):
             if runtime_identity(service) != identity:
                 raise ValueError('Discourse runtime changed during backup')
             manifest = {'format': 'turnkey-discourse-native-v1', 'image_id': identity,
+                        'native_filename': candidates[0].name,
                         'files': {name: digest(work / name) for name in FILES}}
             (work / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True, indent=2) + '\n')
             verify(work)
@@ -232,6 +245,7 @@ def restore(bundle, recovery):
     with LOCK.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = verify(bundle)
+        version = native_version(json.loads(regular(bundle / 'manifest.json').read_bytes())['native_filename'])
         if runtime_identity(service) != identity:
             raise ValueError('Destination Discourse image is not compatible with the backup')
         managed_mail_config(service)
@@ -250,7 +264,7 @@ def restore(bundle, recovery):
             subprocess.run(['systemctl', 'restart', 'turnkey-discourse.service'], check=True)
             if runtime_identity(service) != identity:
                 raise ValueError('Destination runtime changed before restore')
-            name = 'turnkey-restore-' + uuid.uuid4().hex + '.tar.gz'
+            name = 'turnkey-restore-' + uuid.uuid4().hex + version + '.tar.gz'
             destination = BACKUPS / name
             with regular(bundle / 'backup.tar.gz').open('rb') as source, destination.open('xb') as output:
                 shutil.copyfileobj(source, output)

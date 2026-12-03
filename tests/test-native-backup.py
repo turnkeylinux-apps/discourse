@@ -101,7 +101,7 @@ class NativeBundleTest(unittest.TestCase):
         def run(args, **kwargs):
             self.assertEqual(args[:5], ['docker', 'exec', 'app', 'discourse', 'backup'])
             self.assertEqual(args[-1], '--s3-uploads')
-            (self.backups / (args[5] + '-v1.tar.gz')).write_bytes(b'broken' if bad_native else self.native)
+            (self.backups / (args[5] + '-v2026-12-0-latest-20261126120000.tar.gz')).write_bytes(b'broken' if bad_native else self.native)
         with patch.object(backup, 'BACKUPS', self.backups), patch.object(backup, 'LOCK', self.lock), \
              patch.object(backup, 'service_module', return_value=self.service), \
              patch.object(backup.subprocess, 'run', side_effect=run), \
@@ -199,6 +199,7 @@ class NativeBundleTest(unittest.TestCase):
         self.assertEqual(calls[1], ['docker', 'exec', 'app', 'discourse', 'enable_restore'])
         self.assertEqual(calls[2][:4], ['docker', 'exec', 'app', 'discourse'])
         self.assertEqual(calls[2][4], 'restore')
+        self.assertRegex(calls[2][5], r'^turnkey-restore-[0-9a-f]{32}-v2026-12-0-latest-20261126120000\.tar\.gz$')
         self.assertTrue(self.hold.is_file())
         self.assertTrue((recovery / 'verified').is_file())
         self.assertEqual(list(self.backups.glob('turnkey-restore-*')), [])
@@ -212,6 +213,25 @@ class NativeBundleTest(unittest.TestCase):
                 backup.restore(self.out, recovery2)
         self.assertTrue(self.hold.is_file())
         self.assertTrue((recovery2 / 'verified').is_file())
+
+    def test_native_filename_validation_precedes_restore_mutation(self):
+        self.run_create()
+        manifest_path = self.out / 'manifest.json'
+        original = json.loads(manifest_path.read_text())
+        self.assertTrue(original['native_filename'].endswith('-v2026-12-0-latest-20261126120000.tar.gz'))
+        for invalid in (None, '../escape-v20261126120000.tar.gz',
+                        'turnkey-restore-123.tar.gz', 'x-v20261126120000.tar.gz/extra'):
+            with self.subTest(filename=invalid):
+                manifest = original.copy()
+                manifest['native_filename'] = invalid
+                manifest_path.write_text(json.dumps(manifest))
+                with patch.object(backup, 'LOCK', self.lock), \
+                     patch.object(backup, 'service_module', return_value=self.service), \
+                     patch.object(backup, 'create') as create:
+                    with self.assertRaisesRegex(ValueError, 'Invalid native backup filename'):
+                        backup.restore(self.out, self.out.parent / 'recovery')
+                    create.assert_not_called()
+                    self.assertFalse(self.hold.exists())
 
     def test_restore_rejects_wrong_image_or_external_smtp_before_changes(self):
         self.run_create()
