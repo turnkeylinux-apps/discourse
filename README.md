@@ -52,3 +52,17 @@ the directory as confidential backup data and authenticate it through the
 backup system; its checksums detect changes but do not authenticate the source.
 Native restore and the backup system's rollback integration require a separate
 recovery workflow.
+
+To restore a verified bundle to a freshly initialized appliance running the
+same Discourse image, keep a private copy of its current state and run:
+
+```sh
+turnkey-discourse-backup restore /path/to/bundle --fresh --recovery-dir /path/to/new-recovery-directory
+```
+
+The restore keeps the destination hostname and network configuration. It saves
+and verifies the destination's current data first. Mail remains held while you
+review the restored site. After checking the hostname and mail settings, run
+`turnkey-discourse-backup enable-mail` to enable its managed SMTP listener.
+If the restore fails, the hold and recovery directory remain available for
+inspection. This recovery bundle is separate from TKLBAM rollback.

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Create and verify a private Discourse native recovery bundle."""
 import argparse
+from contextlib import nullcontext
 import fcntl
 import gzip
 import hashlib
@@ -165,13 +166,14 @@ def verify(bundle):
     return manifest['image_id']
 
 
-def create(destination):
+def create(destination, lock_held=False):
     service = service_module()
     if destination.exists() or destination.is_symlink():
         raise ValueError('Recovery bundle destination already exists')
     destination.parent.resolve(strict=True)
-    with LOCK.open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (nullcontext() if lock_held else LOCK.open('a')) as lock:
+        if not lock_held:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = runtime_identity(service)
         token = 'turnkey-' + uuid.uuid4().hex
         destination.mkdir(mode=0o700)
@@ -212,18 +214,96 @@ def create(destination):
                 shutil.rmtree(work)
 
 
+
+def managed_mail_config(service):
+    state = config_data(service.CONFIG, service.STATE)
+    config = yaml.safe_load(regular(service.CONFIG).read_bytes())
+    env = config.get('env')
+    if (not isinstance(env, dict) or env.get('DISCOURSE_SMTP_ADDRESS') != state['gateway'] or
+            str(env.get('DISCOURSE_SMTP_PORT')) != '2526' or
+            any(key.startswith('DISCOURSE_SMTP_') and key not in
+                ('DISCOURSE_SMTP_ADDRESS', 'DISCOURSE_SMTP_PORT') for key in env)):
+        raise ValueError('Restore requires the managed local SMTP configuration')
+    return state
+
+
+def restore(bundle, recovery):
+    service = service_module()
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        identity = verify(bundle)
+        if runtime_identity(service) != identity:
+            raise ValueError('Destination Discourse image is not compatible with the backup')
+        managed_mail_config(service)
+        if os.path.lexists(service.MAIL_HOLD):
+            raise ValueError('Discourse mail is already held; inspect the prior recovery')
+        # Save a verified rollback bundle before changing the destination.
+        create(recovery, lock_held=True)
+        if runtime_identity(service) != identity:
+            raise ValueError('Destination runtime changed while saving recovery')
+        service.MAIL_HOLD.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(service.MAIL_HOLD, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as marker:
+            marker.write('Recovery in progress or awaiting mail approval\n')
+        try:
+            # Restart the app with its managed SMTP listener closed before restoring.
+            subprocess.run(['systemctl', 'restart', 'turnkey-discourse.service'], check=True)
+            if runtime_identity(service) != identity:
+                raise ValueError('Destination runtime changed before restore')
+            name = 'turnkey-restore-' + uuid.uuid4().hex + '.tar.gz'
+            destination = BACKUPS / name
+            with regular(bundle / 'backup.tar.gz').open('rb') as source, destination.open('xb') as output:
+                shutil.copyfileobj(source, output)
+                owner = BACKUPS.stat()
+                os.fchown(output.fileno(), owner.st_uid, owner.st_gid)
+                os.fchmod(output.fileno(), 0o600)
+            try:
+                subprocess.run(['docker', 'exec', 'app', 'discourse', 'enable_restore'], check=True)
+                subprocess.run(['docker', 'exec', 'app', 'discourse', 'restore', name], check=True)
+            finally:
+                destination.unlink(missing_ok=True)
+        except Exception:
+            raise RuntimeError('Restore incomplete; mail remains held and the pre-restore recovery bundle is retained at ' + str(recovery)) from None
+
+
+def enable_mail():
+    service = service_module()
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not service.MAIL_HOLD.is_file() or service.MAIL_HOLD.is_symlink():
+            raise ValueError('No valid Discourse mail hold is present')
+        state = managed_mail_config(service)
+        runtime_identity(service)
+        service.configure_postfix(state, ipaddress.ip_address(state['address']))
+        service.MAIL_HOLD.unlink()
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('create', 'verify'))
-    parser.add_argument('directory', type=Path)
+    parser.add_argument('action', choices=('create', 'verify', 'restore', 'enable-mail'))
+    parser.add_argument('directory', type=Path, nargs='?')
+    parser.add_argument('--fresh', action='store_true')
+    parser.add_argument('--recovery-dir', type=Path)
     args = parser.parse_args()
     os.umask(0o077)
-    if args.action == 'create':
-        create(args.directory)
-        print('Discourse native recovery bundle created')
+    if args.action == 'enable-mail':
+        if args.directory or args.fresh or args.recovery_dir:
+            parser.error('enable-mail takes no other arguments')
+        enable_mail()
+        print('Discourse mail enabled')
+    elif args.action == 'restore':
+        if not args.directory or not args.fresh or not args.recovery_dir:
+            parser.error('restore requires BUNDLE --fresh --recovery-dir NEW_DIRECTORY')
+        restore(args.directory, args.recovery_dir)
+        print('Discourse restored; mail remains held. Review the site before enabling mail.')
     else:
-        verify(args.directory)
-        print('Discourse native recovery bundle verified')
+        if not args.directory or args.fresh or args.recovery_dir:
+            parser.error('create and verify require a directory only')
+        if args.action == 'create':
+            create(args.directory)
+            print('Discourse native recovery bundle created')
+        else:
+            verify(args.directory)
+            print('Discourse native recovery bundle verified')
 
 
 if __name__ == '__main__':
@@ -231,6 +311,6 @@ if __name__ == '__main__':
         main()
     except yaml.YAMLError:
         raise SystemExit('Discourse recovery bundle: invalid configuration')
-    except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, tarfile.TarError,
+    except (OSError, EOFError, ValueError, RuntimeError, KeyError, IndexError, TypeError, tarfile.TarError,
             subprocess.CalledProcessError) as error:
         raise SystemExit('Discourse recovery bundle: ' + str(error))

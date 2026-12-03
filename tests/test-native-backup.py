@@ -55,7 +55,8 @@ class NativeBundleTest(unittest.TestCase):
         self.lock = root / 'lock'
         self.config = root / 'app.yml'
         self.state = root / 'network.json'
-        self.config.write_text(yaml.safe_dump({'volumes': [
+        self.hold = root / 'mail-hold'
+        self.config.write_text(yaml.safe_dump({'env': {'DISCOURSE_SMTP_ADDRESS': '172.30.0.1', 'DISCOURSE_SMTP_PORT': 2526}, 'volumes': [
             {'volume': {'host': '/var/discourse/shared/standalone', 'guest': '/shared'}},
             {'volume': {'host': '/var/discourse/shared/standalone/log/var-log', 'guest': '/var/log'}},
         ]}))
@@ -75,6 +76,7 @@ class NativeBundleTest(unittest.TestCase):
         class Service:
             CONFIG = case.config
             STATE = case.state
+            MAIL_HOLD = case.hold
             NETWORK = 'turnkey-discourse'
             APP_IMAGE = 'local_discourse/app:latest'
             @staticmethod
@@ -176,6 +178,90 @@ class NativeBundleTest(unittest.TestCase):
         (self.out / 'app.yml').symlink_to(self.config)
         with self.assertRaisesRegex(ValueError, 'regular file'):
             backup.verify(self.out)
+
+    def test_restore_holds_mail_and_preserves_recovery_on_success_and_failure(self):
+        self.run_create()
+        recovery = self.out.parent / 'before-restore'
+        calls = []
+        def create_saved(path, lock_held=False):
+            self.assertTrue(lock_held)
+            path.mkdir()
+            (path / 'verified').write_text('yes')
+        def run(command, **kwargs):
+            self.assertTrue(self.hold.exists())
+            calls.append(command)
+        with patch.object(backup, 'BACKUPS', self.backups), patch.object(backup, 'LOCK', self.lock), \
+             patch.object(backup, 'service_module', return_value=self.service), \
+             patch.object(backup, 'create', side_effect=create_saved), \
+             patch.object(backup.subprocess, 'run', side_effect=run):
+            backup.restore(self.out, recovery)
+        self.assertEqual(calls[0], ['systemctl', 'restart', 'turnkey-discourse.service'])
+        self.assertEqual(calls[1], ['docker', 'exec', 'app', 'discourse', 'enable_restore'])
+        self.assertEqual(calls[2][:4], ['docker', 'exec', 'app', 'discourse'])
+        self.assertEqual(calls[2][4], 'restore')
+        self.assertTrue(self.hold.is_file())
+        self.assertTrue((recovery / 'verified').is_file())
+        self.assertEqual(list(self.backups.glob('turnkey-restore-*')), [])
+        self.hold.unlink()
+        recovery2 = self.out.parent / 'before-failure'
+        with patch.object(backup, 'BACKUPS', self.backups), patch.object(backup, 'LOCK', self.lock), \
+             patch.object(backup, 'service_module', return_value=self.service), \
+             patch.object(backup, 'create', side_effect=create_saved), \
+             patch.object(backup.subprocess, 'run', side_effect=OSError('fixture failure')):
+            with self.assertRaisesRegex(RuntimeError, 'mail remains held'):
+                backup.restore(self.out, recovery2)
+        self.assertTrue(self.hold.is_file())
+        self.assertTrue((recovery2 / 'verified').is_file())
+
+    def test_restore_rejects_wrong_image_or_external_smtp_before_changes(self):
+        self.run_create()
+        config = yaml.safe_load(self.config.read_text())
+        config['env']['DISCOURSE_SMTP_ADDRESS'] = 'smtp.example.invalid'
+        self.config.write_text(yaml.safe_dump(config))
+        with patch.object(backup, 'LOCK', self.lock), patch.object(backup, 'service_module', return_value=self.service), \
+             patch.object(backup, 'create') as saved:
+            with self.assertRaisesRegex(ValueError, 'managed local SMTP'):
+                backup.restore(self.out, self.out.parent / 'before')
+            saved.assert_not_called()
+        self.assertFalse(self.hold.exists())
+        with patch.object(backup, 'LOCK', self.lock), patch.object(backup, 'service_module', return_value=self.service), \
+             patch.object(backup, 'verify', return_value='sha256:' + 'f' * 64), patch.object(backup, 'create') as saved:
+            with self.assertRaisesRegex(ValueError, 'not compatible'):
+                backup.restore(self.out, self.out.parent / 'before')
+            saved.assert_not_called()
+
+    def test_enable_mail_keeps_hold_if_configuration_fails(self):
+        self.hold.write_text('held')
+        with patch.object(backup, 'LOCK', self.lock), patch.object(backup, 'service_module', return_value=self.service), \
+             patch.object(self.service, 'configure_postfix', create=True, side_effect=OSError('failure')):
+            with self.assertRaises(OSError):
+                backup.enable_mail()
+        self.assertTrue(self.hold.exists())
+
+    def test_service_start_respects_persistent_mail_hold(self):
+        from types import SimpleNamespace
+        service_path = Path(__file__).resolve().parents[1] / 'overlay/usr/local/sbin/turnkey-discourse'
+        loader = importlib.machinery.SourceFileLoader('discourse_service_for_restore_test', str(service_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        service = importlib.util.module_from_spec(spec)
+        loader.exec_module(service)
+        def run(*args, **kwargs):
+            if args[:3] == ('docker', 'network', 'inspect'):
+                return json.dumps([{'Id': 'network-1'}])
+            if args[:2] == ('docker', 'inspect'):
+                return json.dumps([{'NetworkSettings': {'Networks': {
+                    'turnkey-discourse': {'NetworkID': 'network-1', 'IPAddress': self.net['address']}}}}])
+            return ''
+        self.hold.write_text('held')
+        with patch.object(service, 'STATE', self.state), patch.object(service, 'MAIL_HOLD', self.hold), \
+             patch.object(service, 'clear_listener'), patch.object(service, 'network_info', return_value=self.net), \
+             patch.object(service, 'run', side_effect=run), patch.object(service.subprocess, 'run', return_value=SimpleNamespace(returncode=0)), \
+             patch.object(service.os, 'chdir'), patch.object(service, 'configure_postfix') as configure:
+            service.start()
+            configure.assert_not_called()
+            self.hold.unlink()
+            service.start()
+            configure.assert_called_once()
 
     def test_existing_destination_is_untouched(self):
         self.out.mkdir()
