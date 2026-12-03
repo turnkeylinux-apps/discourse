@@ -17,6 +17,7 @@ import yaml
 ROOT = Path('/var/discourse')
 CONFIG = ROOT / 'containers/app.yml'
 STATE = Path('/var/lib/turnkey-discourse/network.json')
+MAIL_HOLD = STATE.parent / 'mail-hold'
 NETWORK = 'turnkey-discourse'
 SEED_IMAGE = 'local_discourse/turnkey-build:latest'
 APP_IMAGE = 'local_discourse/app:latest'
@@ -244,7 +245,8 @@ def start():
     address = ipaddress.ip_address(details['NetworkSettings']['Networks'][NETWORK]['IPAddress'])
     if str(address) != state['address']:
         raise RuntimeError('Discourse container address does not match its reserved address')
-    configure_postfix(state, address)
+    if not os.path.lexists(MAIL_HOLD):
+        configure_postfix(state, address)
 
 
 def main():
