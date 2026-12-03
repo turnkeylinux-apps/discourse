@@ -5,9 +5,13 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import os
+import subprocess
 import json
 from pathlib import Path
 import tarfile
+import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -249,6 +253,105 @@ class NativeBundleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'not compatible'):
                 backup.restore(self.out, self.out.parent / 'before')
             saved.assert_not_called()
+
+    def test_participant_failed_apply_rolls_back_synthetic_data(self):
+        self.run_create()
+        root = self.out.parent
+        participant = root / 'participant'
+        participant.mkdir(mode=0o700)
+        old_native = gzip.compress(archive({'dump.sql.gz': gzip.compress(b'OLD SQL'),
+                                            'uploads/default/original/old.png': b'OLD IMAGE'}))
+        live = {'payload': old_native}
+        restored_names = []
+        old_config = self.config.read_bytes()
+        old_network = self.state.read_bytes()
+        def snapshot(path, lock_held=False):
+            self.assertTrue(lock_held)
+            shutil.copytree(self.out, path)
+            (path / 'backup.tar.gz').write_bytes(old_native)
+            manifest = json.loads((path / 'manifest.json').read_text())
+            manifest['files']['backup.tar.gz'] = backup.digest(path / 'backup.tar.gz')
+            manifest['native_filename'] = 'old-v2026-12-0-latest-20261125120000.tar.gz'
+            (path / 'manifest.json').write_text(json.dumps(manifest))
+        def run(command, **kwargs):
+            if command[:5] == ['docker', 'exec', 'app', 'discourse', 'restore']:
+                self.assertTrue(self.hold.is_file())
+                restored_names.append(command[5])
+                restored = (self.backups / command[5]).read_bytes()
+                live['payload'] = restored
+                if restored != old_native:
+                    raise subprocess.CalledProcessError(1, command)
+        with patch.object(backup, 'PARTICIPANT', participant), patch.object(backup, 'BACKUPS', self.backups), \
+             patch.object(backup, 'LOCK', self.lock), patch.object(backup, 'service_module', return_value=self.service), \
+             patch.object(backup, 'create', side_effect=snapshot), patch.object(backup.subprocess, 'run', side_effect=run), \
+             patch.dict(os.environ, {'TKLBAM_ROLLBACK_DIR': str(participant)}):
+            with patch.object(sys, 'argv', ['helper', 'participant-prepare', str(self.out)]):
+                backup.main()
+            self.assertTrue(self.hold.is_file())
+            with patch.object(sys, 'argv', ['helper', 'participant-apply', str(self.out)]):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    backup.main()
+            self.assertNotEqual(live['payload'], old_native)
+            original = (self.out / 'manifest.json').read_bytes()
+            (self.out / 'manifest.json').write_bytes(original + b' ')
+            with patch.object(sys, 'argv', ['helper', 'participant-apply', str(self.out)]):
+                with self.assertRaisesRegex(ValueError, 'prepared'):
+                    backup.main()
+            (self.out / 'manifest.json').write_bytes(original)
+            self.assertTrue((participant / 'discourse-before' / 'manifest.json').exists())
+            with patch.object(sys, 'argv', ['helper', 'participant-rollback']):
+                backup.main()
+        self.assertEqual(live['payload'], old_native)
+        self.assertEqual(len(restored_names), 2)
+        self.assertTrue(restored_names[0].endswith('-v2026-12-0-latest-20261126120000.tar.gz'))
+        self.assertTrue(restored_names[1].endswith('-v2026-12-0-latest-20261125120000.tar.gz'))
+        self.assertTrue(self.hold.is_file())
+        self.assertEqual(self.config.read_bytes(), old_config)
+        self.assertEqual(self.state.read_bytes(), old_network)
+
+    def test_rollback_before_snapshot_is_a_noop(self):
+        participant = self.out.parent / 'participant'
+        participant.mkdir(mode=0o700)
+        with patch.object(backup, 'PARTICIPANT', participant), patch.object(backup, 'LOCK', self.lock), \
+             patch.object(backup, 'service_module', return_value=self.service), \
+             patch.object(backup.subprocess, 'run') as execute, \
+             patch.dict(os.environ, {'TKLBAM_ROLLBACK_DIR': str(participant)}):
+            backup.participant_rollback()
+            execute.assert_not_called()
+        self.assertFalse(self.hold.exists())
+
+    def test_participant_rejects_noncanonical_state_and_changed_bundle(self):
+        self.run_create()
+        participant = self.out.parent / 'participant'
+        participant.mkdir(mode=0o700)
+        with patch.object(backup, 'PARTICIPANT', participant), patch.dict(os.environ, {'TKLBAM_ROLLBACK_DIR': str(participant / '..')}):
+            with self.assertRaisesRegex(ValueError, 'participant directory'):
+                backup.participant_directory()
+        with patch.object(backup, 'PARTICIPANT', participant), patch.dict(os.environ, {'TKLBAM_ROLLBACK_DIR': str(participant)}), \
+             patch.object(backup, 'LOCK', self.lock), patch.object(backup, 'service_module', return_value=self.service):
+            with self.assertRaises((OSError, ValueError)):
+                backup.participant_apply(self.out)
+        self.assertFalse(self.hold.exists())
+
+    def test_participant_prepare_rejects_unsafe_native_name_before_mutation(self):
+        self.run_create()
+        participant = self.out.parent / 'participant'
+        participant.mkdir(mode=0o700)
+        manifest_path = self.out / 'manifest.json'
+        original = json.loads(manifest_path.read_text())
+        for name in (None, '../escape-v20261126120000.tar.gz', 'missing-version.tar.gz'):
+            manifest = original.copy()
+            manifest['native_filename'] = name
+            manifest_path.write_text(json.dumps(manifest))
+            with self.subTest(name=name), patch.object(backup, 'PARTICIPANT', participant), \
+                 patch.object(backup, 'LOCK', self.lock), patch.object(backup, 'service_module', return_value=self.service), \
+                 patch.object(backup, 'create') as create, patch.object(backup.subprocess, 'run') as run, \
+                 patch.dict(os.environ, {'TKLBAM_ROLLBACK_DIR': str(participant)}):
+                with self.assertRaisesRegex(ValueError, 'Invalid native backup filename'):
+                    backup.participant_prepare(self.out)
+                create.assert_not_called()
+                run.assert_not_called()
+                self.assertFalse(self.hold.exists())
 
     def test_enable_mail_keeps_hold_if_configuration_fails(self):
         self.hold.write_text('held')

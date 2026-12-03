@@ -22,6 +22,7 @@ import yaml
 SERVICE_PATH = '/usr/local/sbin/turnkey-discourse'
 BACKUPS = Path('/var/discourse/shared/standalone/backups/default')
 LOCK = Path('/run/lock/turnkey-discourse-backup.lock')
+PARTICIPANT = Path('/var/backups/tklbam-rollback/participant')
 FILES = ('backup.tar.gz', 'app-image.tar.gz', 'app.yml', 'network.json')
 IMAGE_ID = re.compile(r'^sha256:[0-9a-f]{64}$')
 NATIVE_NAME = re.compile(r'^[A-Za-z0-9_-]+(?P<version>-v(?:\d{4}-\d{1,2}-\d+(?:-latest(?:-\d+)?)?-)?\d{14})\.tar\.gz$')
@@ -240,44 +241,151 @@ def managed_mail_config(service):
     return state
 
 
+def create_mail_hold(service):
+    service.MAIL_HOLD.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(service.MAIL_HOLD, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as marker:
+        marker.write('Recovery in progress or awaiting mail approval\n')
+        marker.flush()
+        os.fsync(marker.fileno())
+
+
+def restart_with_hold():
+    subprocess.run(['systemctl', 'restart', 'turnkey-discourse.service'], check=True)
+
+
+def apply_native(bundle, identity, service):
+    if runtime_identity(service) != identity:
+        raise ValueError('Destination runtime changed before restore')
+    version = native_version(json.loads(regular(bundle / 'manifest.json').read_bytes())['native_filename'])
+    name = 'turnkey-restore-' + uuid.uuid4().hex + version + '.tar.gz'
+    destination = BACKUPS / name
+    with regular(bundle / 'backup.tar.gz').open('rb') as source, destination.open('xb') as output:
+        shutil.copyfileobj(source, output)
+        owner = BACKUPS.stat()
+        os.fchown(output.fileno(), owner.st_uid, owner.st_gid)
+        os.fchmod(output.fileno(), 0o600)
+    try:
+        subprocess.run(['docker', 'exec', 'app', 'discourse', 'enable_restore'], check=True)
+        subprocess.run(['docker', 'exec', 'app', 'discourse', 'restore', name], check=True)
+    finally:
+        destination.unlink(missing_ok=True)
+
+
 def restore(bundle, recovery):
     service = service_module()
     with LOCK.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = verify(bundle)
-        version = native_version(json.loads(regular(bundle / 'manifest.json').read_bytes())['native_filename'])
         if runtime_identity(service) != identity:
             raise ValueError('Destination Discourse image is not compatible with the backup')
         managed_mail_config(service)
         if os.path.lexists(service.MAIL_HOLD):
             raise ValueError('Discourse mail is already held; inspect the prior recovery')
-        # Save a verified rollback bundle before changing the destination.
         create(recovery, lock_held=True)
         if runtime_identity(service) != identity:
             raise ValueError('Destination runtime changed while saving recovery')
-        service.MAIL_HOLD.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(service.MAIL_HOLD, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'w') as marker:
-            marker.write('Recovery in progress or awaiting mail approval\n')
+        create_mail_hold(service)
         try:
-            # Restart the app with its managed SMTP listener closed before restoring.
-            subprocess.run(['systemctl', 'restart', 'turnkey-discourse.service'], check=True)
-            if runtime_identity(service) != identity:
-                raise ValueError('Destination runtime changed before restore')
-            name = 'turnkey-restore-' + uuid.uuid4().hex + version + '.tar.gz'
-            destination = BACKUPS / name
-            with regular(bundle / 'backup.tar.gz').open('rb') as source, destination.open('xb') as output:
-                shutil.copyfileobj(source, output)
-                owner = BACKUPS.stat()
-                os.fchown(output.fileno(), owner.st_uid, owner.st_gid)
-                os.fchmod(output.fileno(), 0o600)
-            try:
-                subprocess.run(['docker', 'exec', 'app', 'discourse', 'enable_restore'], check=True)
-                subprocess.run(['docker', 'exec', 'app', 'discourse', 'restore', name], check=True)
-            finally:
-                destination.unlink(missing_ok=True)
+            restart_with_hold()
+            apply_native(bundle, identity, service)
         except Exception:
             raise RuntimeError('Restore incomplete; mail remains held and the pre-restore recovery bundle is retained at ' + str(recovery)) from None
+
+
+def participant_directory():
+    supplied = os.environ.get('TKLBAM_ROLLBACK_DIR')
+    if not supplied or Path(supplied) != PARTICIPANT or PARTICIPANT.resolve(strict=True) != PARTICIPANT:
+        raise ValueError('Invalid TKLBAM participant directory')
+    info = PARTICIPANT.stat()
+    if not PARTICIPANT.is_dir() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('Untrusted TKLBAM participant directory')
+    return PARTICIPANT
+
+
+def sync_bundle(bundle):
+    for name in (*FILES, 'manifest.json'):
+        with regular(bundle / name).open('rb') as stream:
+            os.fsync(stream.fileno())
+    fd = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    fd = os.open(bundle.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def participant_prepare(bundle):
+    state = participant_directory()
+    recovery = state / 'discourse-before'
+    ready = state / 'discourse-prepared.json'
+    service = service_module()
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        identity = verify(bundle)
+        if runtime_identity(service) != identity:
+            raise ValueError('Destination Discourse image is not compatible with the backup')
+        managed_mail_config(service)
+        if os.path.lexists(service.MAIL_HOLD) or os.path.lexists(ready):
+            raise ValueError('Existing recovery state requires inspection')
+        create(recovery, lock_held=True)
+        if runtime_identity(service) != identity or verify(recovery) != identity:
+            raise ValueError('Destination runtime changed while saving recovery')
+        sync_bundle(recovery)
+        create_mail_hold(service)
+        restart_with_hold()
+        record = {'incoming_manifest_sha256': digest(bundle / 'manifest.json'), 'image_id': identity}
+        tmp = state / 'discourse-prepared.tmp'
+        with tmp.open('x') as stream:
+            json.dump(record, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, ready)
+        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def participant_apply(bundle):
+    state = participant_directory()
+    service = service_module()
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record = json.loads(regular(state / 'discourse-prepared.json').read_bytes())
+        identity = verify(bundle)
+        if (not isinstance(record, dict) or record.get('image_id') != identity or
+                record.get('incoming_manifest_sha256') != digest(bundle / 'manifest.json') or
+                verify(state / 'discourse-before') != identity or not service.MAIL_HOLD.is_file() or
+                service.MAIL_HOLD.is_symlink()):
+            raise ValueError('Invalid prepared Discourse recovery state')
+        managed_mail_config(service)
+        restart_with_hold()
+        apply_native(bundle, identity, service)
+
+
+def participant_rollback():
+    state = participant_directory()
+    service = service_module()
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        recovery = state / 'discourse-before'
+        if not os.path.lexists(recovery) and not os.path.lexists(state / 'discourse-prepared.json'):
+            # Prepare stopped before publishing a snapshot; apply could not start.
+            return
+        identity = verify(recovery)
+        managed_mail_config(service)
+        if not os.path.lexists(service.MAIL_HOLD):
+            create_mail_hold(service)
+        elif service.MAIL_HOLD.is_symlink() or not service.MAIL_HOLD.is_file():
+            raise ValueError('Invalid Discourse mail hold')
+        restart_with_hold()
+        apply_native(recovery, identity, service)
 
 
 def enable_mail():
@@ -293,13 +401,22 @@ def enable_mail():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('create', 'verify', 'restore', 'enable-mail'))
+    parser.add_argument('action', choices=('create', 'verify', 'restore', 'enable-mail', 'participant-prepare', 'participant-apply', 'participant-rollback'))
     parser.add_argument('directory', type=Path, nargs='?')
     parser.add_argument('--fresh', action='store_true')
     parser.add_argument('--recovery-dir', type=Path)
     args = parser.parse_args()
     os.umask(0o077)
-    if args.action == 'enable-mail':
+    if args.action.startswith('participant-'):
+        if args.fresh or args.recovery_dir or (args.action == 'participant-rollback') == bool(args.directory):
+            parser.error('participant prepare/apply require a bundle; rollback takes no bundle')
+        if args.action == 'participant-prepare':
+            participant_prepare(args.directory)
+        elif args.action == 'participant-apply':
+            participant_apply(args.directory)
+        else:
+            participant_rollback()
+    elif args.action == 'enable-mail':
         if args.directory or args.fresh or args.recovery_dir:
             parser.error('enable-mail takes no other arguments')
         enable_mail()
