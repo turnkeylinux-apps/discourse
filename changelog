@@ -3,6 +3,9 @@ turnkey-discourse-19.1.1 (1) turnkey; urgency=high
   * Generate a unique machine ID on fresh installations and preserve the
     destination identity when restoring older backups with TKLBAM 1.5.11.
 
+  * Back up and restore Discourse topics and uploads with the signed
+    TKLBAM profile, with rollback if a restore fails.
+
  -- Liraz Siri <liraz@liraz.org>  Thu, 03 Dec 2026 15:33:52 +0800
 
 turnkey-discourse-19.1 (1) turnkey; urgency=medium
